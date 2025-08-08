@@ -1,0 +1,4 @@
+    - add additional verification and justification for subnets larger that /24
+    - Instead of just plain text, format the pipeline's output into clear markdown tables and collapsible sections
+    - Automated Subnet Creation: A VNet is rarely useful without subnets. extend automation to handle this common next step
+    - Project Scaffolding Script:give devops a .sh script to initiate new VNet requests

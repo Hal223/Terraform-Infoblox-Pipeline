@@ -1,0 +1,124 @@
+# This pipeline runs on pull requests to validate changes.
+
+pr:
+- main # Target branch for the PR
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+- stage: A_Get_IPAM_Reservation
+  displayName: '1. Get or Reserve IP Space'
+  jobs:
+  - job: GetOrCreateIPs
+    displayName: 'Get IPs from PR Comment or Infoblox'
+    steps:
+    - task: PowerShell@2
+      displayName: 'Set IPAM_COMMENT_TAG variable'
+      inputs:
+        targetType: 'inline'
+        script: 'Write-Host "##vso[task.setvariable variable=IPAM_COMMENT_TAG]#InfobloxReservation-PR-$(System.PullRequest.PullRequestId)"'
+    - task: Bash@3
+      name: GetCIDRs
+      displayName: 'Check PR comments or call Infoblox API'
+      env:
+        IB_USER: $(INFOBLOX_USER)
+        IB_PASS: $(INFOBLOX_PASS)
+        IB_URL: $(INFOBLOX_URL)
+        IB_PARENT_REF: $(INFOBLOX_PARENT_REF)
+        AZDO_TOKEN: $(System.AccessToken) # Pipeline's own OAuth token for AzDO API
+        PR_ID: $(System.PullRequest.PullRequestId)
+        API_VERSION: '7.1-preview.1'
+        ORG_URL: $(System.CollectionUri)
+        PROJECT: $(System.TeamProject)
+        REPO_ID: $(Build.Repository.ID)
+      script: |
+        set -e
+        # Exit cleanly if no IPAM requests are made.
+        if [ ! -s "ipam_requests.tfvars.json" ]; then
+          echo "ipam_requests.tfvars.json is empty or does not exist. Skipping IPAM reservation."
+          echo 'allocated_vnets = {}' > generated.auto.tfvars.json
+          exit 0
+        fi
+
+        # --- Helper to call the Azure DevOps API ---
+        azdo_api() {
+          local method=$1 url=$2 body=$3
+          curl -s -X $method -u ":${AZDO_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "${body}" \
+            "${ORG_URL}${PROJECT}/_apis/git/repositories/${REPO_ID}/pullrequests/${PR_ID}/${url}?api-version=${API_VERSION}"
+        }
+
+        # 1. Check for an existing reservation comment on the PR
+        echo "Searching for existing reservation on PR #${PR_ID}..."
+        COMMENT_CONTENT=$(azdo_api "GET" "threads" | jq -r ".value[] | select(.comments[0].content | contains(\"${IPAM_COMMENT_TAG}\")) | .comments[0].content" | head -n 1)
+
+        # --- Function to get next available network from Infoblox ---
+        get_next_network() {
+          local region=$1 mask=$2 request_key=$3
+          # WAPI call now returns the full object, including the '_ref'
+          curl -ksS -u "${IB_USER}:${IB_PASS}" \
+            -X POST "${IB_URL}/wapi/v2.11/network?_function=next_available_network&_return_fields=network,comment,_ref" \
+            -H "Content-Type: application/json" \
+            -d "{\"parent\": \"${IB_PARENT_REF}\", \"prefix_len\": ${mask}, \"comment\": \"Azure PR #${PR_ID} for ${request_key} in ${region}\"}" | jq -c '{cidr: .network, ref: ._ref}'
+        }
+
+        if [[ -n "$COMMENT_CONTENT" ]]; then
+          echo "Found existing reservation. Reusing IPs."
+          RESERVATION_DATA=$(echo "$COMMENT_CONTENT" | sed -n '/```json/,/```/p' | sed '1d;$d')
+        else
+          echo "No reservation found. Calling Infoblox API..."
+          REQUESTS=$(jq -c '.new_vnet_requests' ipam_requests.tfvars.json)
+          COMMENT_RESERVATIONS='{}'
+
+          for vnet_key in $(echo "$REQUESTS" | jq -r 'keys[]'); do
+            REQUEST_DATA=$(echo "$REQUESTS" | jq -r --arg key "$vnet_key" '.[$key]')
+            MASK_SIZE=$(echo "$REQUEST_DATA" | jq -r '.mask_size')
+            echo "Reserving IPs for ${vnet_key} (mask: /${MASK_SIZE})..."
+
+            EASTUS_DATA=$(get_next_network "EastUS" "$MASK_SIZE" "$vnet_key")
+            CENTRALUS_DATA=$(get_next_network "CentralUS" "$MASK_SIZE" "$vnet_key")
+
+            COMMENT_RESERVATIONS=$(jq -n --argjson existing "$COMMENT_RESERVATIONS" --arg key "$vnet_key" --argjson eastus "$EASTUS_DATA" --argjson centralus "$CENTRALUS_DATA" \
+              '$existing + {($key): {"eastus": $eastus, "centralus": $centralus}}')
+          done
+
+          RESERVATION_DATA=$COMMENT_RESERVATIONS
+          COMMENT_BODY="{ \"comments\": [ { \"parentCommentId\": 0, \"content\": \"${IPAM_COMMENT_TAG}\\n\\nTerraform Plan requires these IPs:\\n\\n\`\`\`json\\n${RESERVATION_DATA}\\n\`\`\`\" } ], \"status\": \"active\" }"
+
+          # 3. Post the new comment to the PR
+          echo "Posting reservation details to PR comment..."
+          azdo_api "POST" "threads" "${COMMENT_BODY}" > /dev/null
+        fi
+
+        # 4. Generate the .auto.tfvars.json file for Terraform to consume
+        echo "Generating tfvars file from reservation data..."
+        ALLOCATED_VNETS='{}'
+        for vnet_key in $(echo "$RESERVATION_DATA" | jq -r 'keys[]'); do
+          NAME_PREFIX=$(jq -r --arg key "$vnet_key" '.new_vnet_requests[$key].name_prefix' ipam_requests.tfvars.json)
+          EASTUS_CIDR=$(echo "$RESERVATION_DATA" | jq -r --arg key "$vnet_key" '.[$key].eastus.cidr')
+          CENTRALUS_CIDR=$(echo "$RESERVATION_DATA" | jq -r --arg key "$vnet_key" '.[$key].centralus.cidr')
+
+          ALLOCATED_VNETS=$(jq -n --argjson existing "$ALLOCATED_VNETS" --arg key "$vnet_key" --arg prefix "$NAME_PREFIX" --arg eastus_cidr "$EASTUS_CIDR" --arg centralus_cidr "$CENTRALUS_CID
+
+- stage: B_Terraform_Plan
+  displayName: '2. Terraform Plan'
+  dependsOn: A_Get_IPAM_Reservation
+  jobs:
+  - job: Plan
+    variables:
+      eastus_cidr: $[ stageDependencies.A_Get_IPAM_Reservation.GetOrCreateIPs.outputs['GetCIDRs.eastus_cidr'] ]
+      centralus_cidr: $[ stageDependencies.A_Get_IPAM_Reservation.GetOrCreateIPs.outputs['GetCIDRs.centralus_cidr'] ]
+    steps:
+      # Standard Terraform Init & Plan steps...
+      - task: TerraformInstaller@0
+      # ...
+      - task: TerraformCLI@0
+        displayName: 'Terraform Plan'
+        inputs:
+          command: 'plan'
+          commandOptions: >-
+            -var="eastus_address_space=$(eastus_cidr)"
+            -var="centralus_address_space=$(centralus_cidr)"
+          environmentServiceNameAzureRM: 'YourAzureServiceConnection'

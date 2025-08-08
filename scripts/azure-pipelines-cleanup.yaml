@@ -1,0 +1,56 @@
+# This pipeline is triggered by a webhook when a PR is abandoned.
+
+trigger: none # This will be triggered by a Service Hook, not by code commits
+
+parameters:
+- name: pullRequestId
+  displayName: 'Pull Request ID to clean up'
+  type: string
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+- stage: A_Cleanup_IPAM
+  displayName: '1. Remove Infoblox Reservation'
+  jobs:
+  - job: RemoveIPs
+    displayName: 'Find PR comment and delete IPs'
+    steps:
+    - task: Bash@3
+      displayName: 'Call Infoblox WAPI to DELETE reservations'
+      env:
+        IB_USER: $(INFOBLOX_USER)
+        IB_PASS: $(INFOBLOX_PASS)
+        IB_URL: $(INFOBLOX_URL)
+        AZDO_TOKEN: $(System.AccessToken)
+        PR_ID: ${{ parameters.pullRequestId }}
+        IPAM_COMMENT_TAG: '#InfobloxReservation' # Must match the CI pipeline
+        # Other AzDO variables needed for the API call...
+        ORG_URL: $(System.CollectionUri)
+        PROJECT: $(System.TeamProject)
+        REPO_ID: $(Build.Repository.ID)
+        API_VERSION: '7.1-preview.1'
+      script: |
+        set -e
+        echo "Starting cleanup for abandoned PR #${PR_ID}"
+        # ... (azdo_api helper function from above) ...
+
+        # 1. Find the reservation comment on the PR
+        COMMENT_JSON=$(azdo_api "GET" "threads" | jq -r ".value[] | select(.comments[0].content | contains(\"${IPAM_COMMENT_TAG}\")) | .comments[0].content" | head -n 1)
+
+        if [[ -z "$COMMENT_JSON" ]]; then
+          echo "No reservation comment found for PR #${PR_ID}. Nothing to clean up."
+          exit 0
+        fi
+
+        # 2. Extract the '_ref' for each network
+        REFS=$(echo "$COMMENT_JSON" | sed -n '/```json/,/```/p' | sed '1d;$d' | jq -r '.[] | .ref')
+
+        # 3. Loop through and delete each reservation
+        for ref in $REFS; do
+          echo "Deleting reservation with ref: ${ref}"
+          curl -ksS -u "${IB_USER}:${IB_PASS}" -X DELETE "${IB_URL}/wapi/v2.11/${ref}"
+        done
+
+        echo "Cleanup complete for PR #${PR_ID}."
